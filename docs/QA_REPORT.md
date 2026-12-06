@@ -1,13 +1,12 @@
-# QA Report — QTax (v1.0.0, versionCode 1)
+# QA Report — QTax (v1.1.0, versionCode 2)
 - **Device:** Samsung Galaxy S10 Lite (`SM-G770F`, `adb-RF8N30L7JBE-qFTOoF._adb-tls-connect._tcp`)
-- **Build Tested:** Signed R8 `QTax-release.apk` (`31,344,192 B`, SHA-256 `F78D0E97FA0B3DEBDAEAD173121E97A5DBBC8A9A6A507AD83B020FA24C976126`, `targetSdk 36`, `minSdk 26`, `arm64-v8a`, `zipalign -c -P 16 4` exit `0`)
-- **VERDICT:** PASS (Static + Crypto + 16 KB + Live R8 Install + Dual Model Load `nativeLoadText rc=0 nativeLoadNlp rc=0` + 0 Crashes + `HostParserTest` Thai Tax Invoice Extraction Verified; live unlocked foreground screenshot capture pending screen PIN unlock)
+- **Build Tested:** Signed R8 `QTax-release.apk` (`31,360,580 B`, SHA-256 `3874322525E24CC530DCD0EF87A17833E122A8B87664AF491B619A8BE8317829`, `targetSdk 36`, `minSdk 26`, `arm64-v8a`, `zipalign -c -P 16 4` exit `0`)
+- **VERDICT:** PASS (Static + Crypto + 16 KB + Live R8 Install/Launch `548 ms` + Dual Model Load `nativeLoadText rc=0 nativeLoadNlp rc=0` + 0 Crashes + `HostTaxSuiteTest` 8/8 Tax Scenarios Verified)
 
 ## Verification Summary
-- `aapt2 dump badging`: `com.pmdeveloper.qtax`, `versionCode='1'`, `versionName='1.0.0'`, `targetSdkVersion:'36'`, `arm64-v8a`, permissions strictly `CAMERA`, `INTERNET`, `ACCESS_NETWORK_STATE`, `BILLING` (zero `READ_MEDIA_IMAGES`).
-- `jarsigner -verify`: `jar verified.` (`JARSIGNER_EXIT=0`) on `QTax-release.aab` (`31,122,752 B`, SHA-256 `91F345DC41047E60DBE592508148C4DD1FC526FD2BFCCE4A792B9E30BD44C077`).
+- `aapt2 dump badging`: `com.pmdeveloper.qtax`, `versionCode='2'`, `versionName='1.1.0'`, `targetSdkVersion:'36'`, `arm64-v8a`, zero `READ_MEDIA_IMAGES`.
+- `jarsigner -verify`: `jar verified.` (`JARSIGNER_EXIT=0`) on `QTax-release.aab` (`31,142,863 B`, SHA-256 `849829CF694561BE314DFB33C7FC1E230FF589CF8BD33DA5FC2E70D2E1A7EEDA`).
 - `apksigner verify`: `CN=PM.Developer, OU=QTax`, SHA-256 `2ede07486f41ae1dc582223cc050c1f17eab37b27678d7d1436635b6faf2158c` (`APKSIGNER_EXIT=0`).
 - `zipalign -c -P 16 4`: `ZIPALIGN_16KB_EXIT=0`.
-- Live S10 Lite R8 Launch: Installed cleanly, launched `com.pmdeveloper.qtax/.MainActivity`, `logcat` confirmed `QTaxAI : nativeLoadText rc=0 nativeLoadNlp rc=0`, crash buffer empty (**0 crashes**). Device screen became PIN-locked (`com.android.systemui`) before unlocked foreground screenshots could be captured.
-- Host Parser Verification (`HostParserTest` on `TaxInvoiceParser.parse()` with real JSON+BBOX+Markdown+QR payload): Confirmed `DOC_TYPE=INPUT_VAT`, `TAX_ID=0105560123456`, `INVOICE_NO=INV-2026-0088`, `SUBTOTAL=1000.0`, `VAT=70.0`, `TOTAL=1070.0`, `HAS_JSON=false`, `HAS_BBOX=false`, `HAS_NLP=false`.
-- Store Graphics: `icon_512.png`, `feature_graphic_1024x500_en/th.png`, and `en/01..04.png` + `th/01..04.png` visually inspected via `read_file`.
+- `HostTaxSuiteTest` (`8/8` groups PASS): Verified `INPUT_VAT` (`1,000 + 70 = 1,070`, Tax ID `0105560123456`, Branch `00001`, Period `12/2026`, `KAIZEN-016` zero JSON/BBOX/Markdown/NLP), `OUTPUT_VAT` (`2,140 -> 140 VAT`), `WHT PND3 3%` & `PND53 2%`, `NON_VAT_EXPENSE`, `TAVI_50`, `DEDUCTION` (`INSURANCE` & `DONATION_2X`), and `ThaiTaxCalculator` 0–35% bracket accuracy (`฿600k` gross -> `฿370k` taxable -> `฿14,500` tax - `฿35k` withheld = `-฿20,500` refund; `฿1.2M` taxable -> `฿165,000` tax at `25%` bracket).
+- Live S10 Lite R8 Launch: Cold start `548 ms`, `QTaxAI : nativeLoadText rc=0 nativeLoadNlp rc=0`, **0 crashes** (device screen PIN-locked so interactive unlocked screenshots remain pending screen unlock).
