@@ -1,0 +1,17 @@
+release-keystore/
+*.jks
+*.keystore
+keystore.properties
+local.properties
+build/
+.gradle/
+.gradle-dist/
+*.apk
+*.aab
+jniLibs/
+assets/models/
+.idea/
+*.iml
+.DS_Store
+scratch/
+docs/qa_*.png

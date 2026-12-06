@@ -1,0 +1,397 @@
+package com.pmdeveloper.qtax;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Offline SME Tax Invoice, VAT 7%, and WHT analyzer combining QTensor OpenThai 2.2 Text OCR
+ * and OpenThai 2.0 NLP Lite. Strictly outputs clean plain text (KAIZEN-016).
+ */
+public final class TaxInvoiceParser {
+    private static final Pattern AMOUNT_PATTERN = Pattern.compile(
+            "(?:THB|฿|USD|\\$|บาท|จำนวนเงิน|จำนวน|ยอดรวมสุทธิ|รวมทั้งสิ้น|ยอดสุทธิ|ภาษีมูลค่าเพิ่ม|ยอดก่อนภาษี|หัก ณ ที่จ่าย|VAT|SUBTOTAL|TOTAL|WHT)?\\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?|[0-9]+\\.[0-9]{2})",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern TAX_ID_PATTERN = Pattern.compile(
+            "(?:(?:Tax\\s*ID|TIN|TAX|เลขประจำตัวผู้เสียภาษี(?:อากร)?|เลขผู้เสียภาษี)[:\\s#\\r\\n-]*)?(\\d[\\s\\-]?\\d{4}[\\s\\-]?\\d{5}[\\s\\-]?\\d{2}[\\s\\-]?\\d|\\d{13})",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern INV_PATTERN = Pattern.compile(
+            "(?:Inv(?:oice)?\\s*(?:No\\.?|#)?|Tax\\s*Inv(?:oice)?\\s*(?:No\\.?)?|เลขที่ใบกำกับ(?:ภาษี)?|เลขที่เอกสาร|เลขที่(?:รายการ)?)[:\\s#\\r\\n]*([A-Z0-9][A-Z0-9\\-/]{3,28})",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern DATE_PATTERN = Pattern.compile(
+            "(\\d{1,2}[\\s/\\-](?:ม\\.ค\\.|ก\\.พ\\.|มี\\.ค\\.|เม\\.ย\\.|พ\\.ค\\.|มิ\\.ย\\.|ก\\.ค\\.|ส\\.ค\\.|ก\\.ย\\.|ต\\.ค\\.|พ\\.ย\\.|ธ\\.ค\\.|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\\d{1,2})[\\s/\\-]\\d{2,4}(?:\\s+\\d{1,2}[:.]\\d{2}(?:\\s*น\\.)?)?)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern BBOX_COMMENT_PATTERN = Pattern.compile("<!--[\\s\\S]*?-->");
+    private static final Pattern JSON_TEXT_FALLBACK = Pattern.compile("\"text\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+    private static final Pattern NOISE_PREFIX_TITLE = Pattern.compile(
+            "^[A-Za-z0-9]{1,6}\\s+(?=(?:นาย|นางสาว|นาง|น\\.ส\\.|บริษัท|บจก\\.|หจก\\.|ร้าน))");
+    private static final Pattern CURRENCY_TYPO = Pattern.compile("(\\d[0-9,]*\\.\\d{2})\\s*พท\\b");
+
+    private TaxInvoiceParser() {}
+
+    public static TaxRecord parse(String rawOcr) {
+        return parse(rawOcr, "", "");
+    }
+
+    public static TaxRecord parse(String rawOcr, String nlpJson, String imagePath) {
+        String cleanText = extractCleanOcrText(rawOcr);
+        NlpSignals nlp = parseNlp(nlpJson);
+
+        TaxRecord r = new TaxRecord();
+        r.id = String.valueOf(System.currentTimeMillis());
+        r.imagePath = imagePath != null ? imagePath : "";
+        r.dateText = extractDate(cleanText, nlp.dates);
+        r.taxId = extractTaxId(cleanText);
+        r.invoiceNo = extractInvoiceNo(cleanText);
+        r.vendorName = detectVendor(cleanText, nlp);
+        classifyDocType(cleanText, r);
+        extractFinancials(cleanText, nlp.moneyValues, r);
+        r.detailText = formatHumanDetails(cleanText);
+        return r;
+    }
+
+    public static String extractCleanOcrText(String rawOutput) {
+        if (rawOutput == null) return "";
+        String trimmed = rawOutput.trim();
+        if (trimmed.isEmpty()) return "";
+
+        String extracted = trimmed;
+        if (trimmed.startsWith("{")) {
+            boolean parsedOk = false;
+            try {
+                JSONObject obj = new JSONObject(trimmed);
+                String t = obj.optString("text", "").trim();
+                if (t.isEmpty()) t = obj.optString("markdown", "").trim();
+                if (!t.isEmpty()) {
+                    extracted = t;
+                    parsedOk = true;
+                }
+            } catch (Exception ignored) {
+            }
+            if (!parsedOk) {
+                Matcher jm = JSON_TEXT_FALLBACK.matcher(trimmed);
+                if (jm.find()) {
+                    extracted = unescapeJsonString(jm.group(1));
+                }
+            }
+        }
+
+        extracted = extracted.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", " ");
+        extracted = BBOX_COMMENT_PATTERN.matcher(extracted).replaceAll(" ");
+        extracted = extracted.replaceAll("(?m)^\\s*#{1,6}\\s*", "");
+        extracted = extracted.replaceAll("(?m)^\\s*[-*_]{3,}\\s*$", "");
+        extracted = extracted.replace("**", "").replace("__", "").replace("`", "").replace("|", " ");
+
+        List<String> cleaned = new ArrayList<>();
+        String[] lines = extracted.split("\\r?\\n");
+        for (String line : lines) {
+            String s = line.replaceAll("\\s+", " ").trim();
+            if (s.isEmpty()) continue;
+            s = NOISE_PREFIX_TITLE.matcher(s).replaceFirst("");
+            s = CURRENCY_TYPO.matcher(s).replaceAll("$1 บาท");
+            s = s.replaceAll("\\s*(?:สแกนตรวจสอบสลิป|ตรวจสอบสลิป|ต้นฉบับ / ORIGINAL)\\s*$", "").trim();
+            if (s.isEmpty() || isUiNoiseLine(s)) continue;
+            cleaned.add(s);
+        }
+        return String.join("\n", cleaned);
+    }
+
+    public static String sanitizeStoredDetail(String stored) {
+        if (stored == null) return "";
+        String s = stored.trim();
+        if (s.isEmpty()) return "";
+        int nlpIdx = s.lastIndexOf("\n\nNLP:");
+        if (nlpIdx >= 0) s = s.substring(0, nlpIdx).trim();
+        if (s.startsWith("NLP:")) s = "";
+        return formatHumanDetails(extractCleanOcrText(s));
+    }
+
+    private static String unescapeJsonString(String s) {
+        return s.replace("\\\"", "\"")
+                .replace("\\/", "/")
+                .replace("\\r\\n", "\n")
+                .replace("\\n", "\n")
+                .replace("\\t", " ")
+                .replace("\\\\", "\\");
+    }
+
+    private static boolean isUiNoiseLine(String s) {
+        String low = s.toLowerCase(Locale.US);
+        return low.equals("in+") || low.equals("in") || low.equals("qr")
+                || s.equals("สแกน") || s.equals("ตรวจสอบสลิป")
+                || s.equals("สแกนตรวจสอบสลิป") || low.equals("scan") || low.equals("verify slip");
+    }
+
+    private static final class NlpSignals {
+        final List<String> orgs = new ArrayList<>();
+        final List<String> persons = new ArrayList<>();
+        final List<String> dates = new ArrayList<>();
+        final List<Double> moneyValues = new ArrayList<>();
+    }
+
+    private static NlpSignals parseNlp(String nlpJson) {
+        NlpSignals sig = new NlpSignals();
+        if (nlpJson == null || nlpJson.trim().isEmpty()) return sig;
+        try {
+            JSONObject root = new JSONObject(nlpJson);
+            if (!root.optBoolean("ok", false)) return sig;
+            JSONArray arr = root.optJSONArray("entities");
+            if (arr == null) return sig;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject eo = arr.optJSONObject(i);
+                if (eo == null) continue;
+                String lbl = eo.optString("label", "").trim().toUpperCase(Locale.US);
+                String txt = eo.optString("text", "").trim();
+                if (lbl.isEmpty() || txt.isEmpty()) continue;
+                if ("ORGANIZATION".equals(lbl)) sig.orgs.add(txt);
+                else if ("PERSON".equals(lbl)) sig.persons.add(txt);
+                else if ("DATE".equals(lbl)) sig.dates.add(txt);
+                else if ("MONEY".equals(lbl)) {
+                    double v = parseFirstNumber(txt);
+                    if (v > 0 && v < 100_000_000.0) sig.moneyValues.add(v);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return sig;
+    }
+
+    private static String extractTaxId(String text) {
+        Matcher m = TAX_ID_PATTERN.matcher(text);
+        while (m.find()) {
+            String digits = m.group(1).replaceAll("[^0-9]", "");
+            if (digits.length() == 13) return digits;
+        }
+        return "";
+    }
+
+    private static String extractInvoiceNo(String text) {
+        Matcher m = INV_PATTERN.matcher(text);
+        while (m.find()) {
+            String tok = m.group(1).trim();
+            String digitsOnly = tok.replaceAll("[^0-9]", "");
+            if (digitsOnly.length() != 13 && tok.length() >= 4) return tok;
+        }
+        return "";
+    }
+
+    private static String detectVendor(String text, NlpSignals nlp) {
+        String[] lines = text.split("\\r?\\n");
+        for (String line : lines) {
+            if (line.contains("บริษัท") || line.contains("หจก.") || line.contains("ห้างหุ้นส่วน")) {
+                String clean = cleanLabel(line);
+                if (clean.length() >= 4 && clean.length() <= 60) return clean;
+            }
+        }
+        String low = text.toLowerCase(Locale.US);
+        if (low.contains("makro") || text.contains("แม็คโคร")) return "Makro";
+        if (low.contains("7-eleven") || text.contains("ซีพี ออลล์")) return "CP ALL / 7-Eleven";
+        if (low.contains("lotus") || text.contains("โลตัส")) return "Lotus's";
+        if (low.contains("big c") || text.contains("บิ๊กซี")) return "Big C";
+        if (low.contains("ptt") || text.contains("ปตท")) return "PTT Station";
+        if (low.contains("mea") || text.contains("การไฟฟ้านครหลวง")) return "MEA";
+        if (low.contains("pea") || text.contains("การไฟฟ้าส่วนภูมิภาค")) return "PEA";
+        if (low.contains("ais")) return "AIS";
+        if (low.contains("true")) return "True";
+        if (low.contains("kbank") || text.contains("กสิกร")) return "KBank / K+";
+        if (low.contains("scb") || text.contains("ไทยพาณิชย์")) return "SCB";
+
+        if (!nlp.orgs.isEmpty()) {
+            String org = cleanLabel(nlp.orgs.get(0));
+            if (org.length() >= 2 && org.length() <= 50) return org;
+        }
+        if (!nlp.persons.isEmpty()) {
+            String person = cleanLabel(nlp.persons.get(0));
+            if (person.length() >= 2 && person.length() <= 50) return person;
+        }
+        for (String line : lines) {
+            String clean = cleanLabel(line);
+            if (clean.length() >= 3 && clean.length() <= 46
+                    && !clean.matches("^[0-9.,:\\-/\\s]+$")
+                    && !clean.contains("ใบกำกับภาษี") && !clean.contains("TAX INVOICE")) {
+                return clean;
+            }
+        }
+        return "Vendor / Tax Invoice";
+    }
+
+    private static String cleanLabel(String s) {
+        return s == null ? "" : s.replaceAll("[|#*`]", "").replaceAll("\\s+", " ").trim();
+    }
+
+    private static void classifyDocType(String text, TaxRecord r) {
+        String low = text.toLowerCase(Locale.US);
+        if (text.contains("หัก ณ ที่จ่าย") || text.contains("50 ทวิ")
+                || low.contains("withholding") || low.contains("wht")) {
+            r.docType = "WHT";
+            r.docReason = text.contains("หัก ณ ที่จ่าย") ? "หัก ณ ที่จ่าย" : "Withholding Tax";
+            return;
+        }
+        if (text.contains("ภาษีขาย") || text.contains("ใบกำกับภาษีขาย")
+                || low.contains("output vat") || low.contains("sales invoice")) {
+            r.docType = "OUTPUT_VAT";
+            r.docReason = text.contains("ภาษีขาย") ? "ภาษีขาย" : "Sales Tax Invoice";
+            return;
+        }
+        r.docType = "INPUT_VAT";
+        if (text.contains("ใบกำกับภาษี")) r.docReason = "ใบกำกับภาษี";
+        else if (low.contains("tax invoice")) r.docReason = "Tax Invoice";
+        else if (low.contains("vat")) r.docReason = "VAT 7%";
+        else r.docReason = "";
+    }
+
+    private static void extractFinancials(String text, List<Double> nlpMoney, TaxRecord r) {
+        String[] lines = text.split("\\r?\\n");
+        double sub = 0.0;
+        double vat = 0.0;
+        double wht = 0.0;
+        double total = 0.0;
+        double bestFallback = 0.0;
+
+        for (String line : lines) {
+            String low = line.toLowerCase(Locale.US);
+            if (low.contains("ค่าธรรมเนียม") || low.contains("fee")
+                    || low.contains("เงินทอน") || low.contains("change")
+                    || low.contains("ผู้เสียภาษี") || low.contains("tax id")) {
+                continue;
+            }
+            double val = lastAmountOnLine(line);
+            if (val <= 0 || val >= 100_000_000.0) continue;
+
+            if (low.contains("หัก ณ ที่จ่าย") || low.contains("withholding") || low.contains("wht")) {
+                wht = Math.max(wht, val);
+            } else if (low.contains("ภาษีมูลค่าเพิ่ม") || low.contains("vat 7") || low.contains("vat7")
+                    || (low.contains("vat") && !low.contains("ก่อน vat") && !low.contains("exclude") && !low.contains("รวม vat"))) {
+                vat = val;
+            } else if (low.contains("ยอดก่อนภาษี") || low.contains("ก่อน vat") || low.contains("ก่อนภาษี")
+                    || low.contains("subtotal") || low.contains("มูลค่าสินค้า") || low.contains("amount before")) {
+                sub = val;
+            } else if (low.contains("ยอดรวมสุทธิ") || low.contains("รวมทั้งสิ้น") || low.contains("ยอดสุทธิ")
+                    || low.contains("grand total") || low.contains("net total") || low.contains("total")
+                    || low.contains("จำนวนเงิน") || low.contains("ยอดชำระ")) {
+                total = Math.max(total, val);
+            } else if (line.contains(".") && val > bestFallback) {
+                bestFallback = val;
+            }
+        }
+
+        if (total == 0.0 && sub > 0.0 && vat > 0.0) {
+            total = round2(sub + vat);
+        }
+        if (total == 0.0 && !nlpMoney.isEmpty()) {
+            for (double v : nlpMoney) if (v > total) total = v;
+        }
+        if (total == 0.0 && bestFallback > 0.0) {
+            total = bestFallback;
+        }
+
+        boolean mentionsVat = text.contains("ใบกำกับภาษี") || text.contains("ภาษีมูลค่าเพิ่ม")
+                || text.toLowerCase(Locale.US).contains("vat");
+
+        if (total > 0.0 && vat == 0.0 && mentionsVat && !"WHT".equals(r.docType)) {
+            vat = round2(total * 7.0 / 107.0);
+        }
+        if (total > 0.0 && sub == 0.0) {
+            sub = round2(Math.max(0.0, total - vat));
+        }
+        if (wht == 0.0 && "WHT".equals(r.docType) && total > 0.0) {
+            wht = round2(total * 0.03);
+        }
+
+        r.subtotal = round2(sub);
+        r.vatAmount = round2(vat);
+        r.vatRate = (vat > 0.0 || mentionsVat) ? 7.0 : 0.0;
+        r.whtAmount = round2(wht);
+        r.grandTotal = round2(total);
+    }
+
+    private static double lastAmountOnLine(String line) {
+        double found = 0.0;
+        Matcher m = AMOUNT_PATTERN.matcher(line);
+        while (m.find()) {
+            double v = parseNumToken(m.group(1));
+            if (v > 0) found = v;
+        }
+        return found;
+    }
+
+    private static double parseFirstNumber(String s) {
+        if (s == null) return 0.0;
+        Matcher m = AMOUNT_PATTERN.matcher(s);
+        while (m.find()) {
+            double v = parseNumToken(m.group(1));
+            if (v > 0) return v;
+        }
+        return 0.0;
+    }
+
+    private static double parseNumToken(String token) {
+        if (token == null) return 0.0;
+        try {
+            return Double.parseDouble(token.replace(",", "").trim());
+        } catch (Exception ignored) {
+            return 0.0;
+        }
+    }
+
+    public static double round2(double v) {
+        return Math.round(v * 100.0) / 100.0;
+    }
+
+    private static String extractDate(String text, List<String> nlpDates) {
+        if (nlpDates != null && !nlpDates.isEmpty()) {
+            String nd = cleanLabel(nlpDates.get(0));
+            if (nd.length() >= 4 && nd.length() <= 24) return nd;
+        }
+        Matcher d = DATE_PATTERN.matcher(text);
+        if (d.find()) {
+            return cleanLabel(d.group(1));
+        }
+        return new SimpleDateFormat("dd/MM/yyyy", Locale.US).format(new Date());
+    }
+
+    private static String formatHumanDetails(String cleanOcr) {
+        if (cleanOcr == null || cleanOcr.trim().isEmpty()) return "";
+        String[] rawLines = cleanOcr.split("\\r?\\n");
+        List<String> lines = new ArrayList<>();
+        for (String line : rawLines) {
+            String t = line.trim();
+            if (!t.isEmpty()) lines.add(t);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < lines.size(); i++) {
+            String cur = lines.get(i);
+            String formatted = cur;
+            if (isPairableLabel(cur) && i + 1 < lines.size()) {
+                String next = lines.get(i + 1);
+                if (!isPairableLabel(next)) {
+                    String lbl = cur.endsWith(":") ? cur : cur + ":";
+                    formatted = lbl + " " + next;
+                    i++;
+                }
+            }
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(formatted);
+            if (sb.length() >= 780) break;
+        }
+        String res = sb.toString().trim();
+        return res.length() > 800 ? res.substring(0, 800) : res;
+    }
+
+    private static boolean isPairableLabel(String s) {
+        if (s == null || s.isEmpty()) return false;
+        if (s.endsWith(":") && s.length() <= 32) return true;
+        String low = s.toLowerCase(Locale.US);
+        return s.equals("เลขประจำตัวผู้เสียภาษี") || s.equals("เลขที่") || s.equals("เลขที่ใบกำกับ")
+                || s.equals("ยอดก่อนภาษี") || s.equals("ภาษีมูลค่าเพิ่ม 7%") || s.equals("ภาษีมูลค่าเพิ่ม")
+                || s.equals("ยอดรวมสุทธิ") || s.equals("รวมทั้งสิ้น") || s.equals("จำนวนเงิน")
+                || low.equals("tax id") || low.equals("invoice no") || low.equals("subtotal") || low.equals("total");
+    }
+}
