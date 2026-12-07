@@ -152,6 +152,9 @@ public final class AppLang {
         m.put("Play Store unavailable offline — check connection to buy or restore", "ไม่สามารถเชื่อมต่อ Google Play — ตรวจสอบอินเทอร์เน็ตเมื่อซื้อหรือกู้คืนสิทธิ์");
         m.put("Camera permission is required to capture an invoice", "ต้องอนุญาตใช้กล้องก่อนถ่ายรูปเอกสารภาษี");
         m.put("Could not read invoice image", "ไม่สามารถอ่านรูปเอกสารได้");
+        m.put("Watch Ad for +2 Free Credits", "ดูโฆษณาสั้น รับเพิ่ม +2 ครั้งฟรี");
+        m.put("Earned +2 free credits!", "รับสิทธิ์เพิ่มฟรี +2 ครั้งแล้ว!");
+        m.put("Ad loading... please try again in a moment", "กำลังโหลดโฆษณา กรุณาลองอีกครั้งสักครู่");
         EN_TO_TH = Collections.unmodifiableMap(m);
     }
 
